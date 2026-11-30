@@ -1,11 +1,15 @@
-name: Compras CI
+name: Compras CI/CD
 on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17-alpine
@@ -36,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           submodules: recursive
       - name: Check contract revision
         run: test "$(git -C vendor/smartstock-infra rev-parse HEAD)" = 9336529e839c465e1a28bc9976df7a177068ca94
@@ -50,4 +55,45 @@ jobs:
       - name: Check coverage
         run: |
           python3 -c 'import glob,sys,xml.etree.ElementTree as ET; files=glob.glob("TestResults/**/coverage.cobertura.xml",recursive=True); assert files; rate=float(ET.parse(files[0]).getroot().attrib["line-rate"]); print(f"Line coverage: {rate:.1%}"); sys.exit(rate < 0.60)'
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: TestResults/**/coverage.cobertura.xml
+          if-no-files-found: error
       - run: docker build -t smartstock-compras .
+
+  publish:
+    name: Publish versioned image to GHCR
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Compute image tag
+        id: image
+        run: printf 'tag=ghcr.io/%s:sha-%s\n' "${GITHUB_REPOSITORY,,}" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.tag }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
